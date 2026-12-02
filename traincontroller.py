@@ -16,9 +16,10 @@ import cma
 from models import Controller
 from tqdm import tqdm
 import numpy as np
-from utils.misc import RolloutGenerator, ASIZE, RSIZE, LSIZE
+from utils.misc import RolloutGenerator, ASIZE
 from utils.misc import load_parameters
 from utils.misc import flatten_parameters
+from utils.world_model import world_model_dims, controller_dir
 
 # parsing
 parser = argparse.ArgumentParser()
@@ -32,6 +33,10 @@ parser.add_argument('--display', action='store_true', help="Use progress bars if
                     "specified.")
 parser.add_argument('--max-workers', type=int, help='Maximum number of workers.',
                     default=32)
+parser.add_argument('--world-model', type=str, default='mdrnn',
+                    choices=['mdrnn', 'transformer'],
+                    help="Latent dynamics model to use ('mdrnn' for the "
+                         "baseline LSTM, 'transformer' for the Transformer).")
 args = parser.parse_args()
 
 # Max number of workers. M
@@ -43,8 +48,12 @@ num_workers = min(args.max_workers, n_samples * pop_size)
 time_limit = 1000
 
 # create tmp dir if non existent and clean it if existent
-tmp_dir = join(args.logdir, 'tmp')
-ctrl_dir = join(args.logdir, 'ctrl')
+tmp_dir = join(args.logdir, 'tmp' if args.world_model == 'mdrnn'
+               else 'tmp_' + args.world_model)
+ctrl_dir = controller_dir(args.logdir, args.world_model)
+
+# sizes read from the trained world model checkpoint
+LATENTS, SUMMARY = world_model_dims(args.logdir, args.world_model)
 
 if __name__ == '__main__':
     # Windows uses the 'spawn' start method, which re-imports this module in
@@ -89,7 +98,8 @@ def slave_routine(p_queue, r_queue, e_queue, p_index):
     sys.stderr = open(join(tmp_dir, str(getpid()) + '.err'), 'a')
 
     with torch.no_grad():
-        r_gen = RolloutGenerator(args.logdir, device, time_limit)
+        r_gen = RolloutGenerator(args.logdir, device, time_limit,
+                                 world_model=args.world_model)
 
         while e_queue.empty():
             if p_queue.empty():
@@ -145,7 +155,7 @@ def main():
     ############################################################################
     #                           Launch CMA                                     #
     ############################################################################
-    controller = Controller(LSIZE, RSIZE, ASIZE)  # dummy instance
+    controller = Controller(LATENTS, SUMMARY, ASIZE)  # dummy instance
 
     # define current best and load parameters
     cur_best = None

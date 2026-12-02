@@ -5,6 +5,8 @@ import torch
 from torchvision import transforms
 import numpy as np
 from models import MDRNNCell, VAE, Controller
+from utils.world_model import (LatentDynamics, controller_dir, load_checkpoint,
+                               world_model_file, DEFAULT_WORLD_MODEL)
 import gym
 import gym.envs.box2d
 
@@ -96,27 +98,35 @@ class RolloutGenerator(object):
     using a controller with previously trained VAE and MDRNN.
 
     :attr vae: VAE model loaded from mdir/vae
-    :attr mdrnn: MDRNN model loaded from mdir/mdrnn
+    :attr mdrnn: latent dynamics model loaded from the world model directory
+        (``mdrnn`` for the LSTM, ``mdrnn_transformer`` for the Transformer),
+        wrapped in ``utils.world_model.LatentDynamics``
     :attr controller: Controller, either loaded from mdir/ctrl or randomly
         initialized
     :attr env: instance of the CarRacing-v0 gym environment
     :attr device: device used to run VAE, MDRNN and Controller
     :attr time_limit: rollouts have a maximum of time_limit timesteps
+    :attr world_model: which dynamics model to use, 'mdrnn' (default) or
+        'transformer'
     """
-    def __init__(self, mdir, device, time_limit):
+    def __init__(self, mdir, device, time_limit,
+                 world_model=DEFAULT_WORLD_MODEL):
         """ Build vae, rnn, controller and environment. """
+        self.world_model = world_model
+
         # Loading world model and vae
-        vae_file, rnn_file, ctrl_file = \
-            [join(mdir, m, 'best.tar') for m in ['vae', 'mdrnn', 'ctrl']]
+        vae_file = join(mdir, 'vae', 'best.tar')
+        ctrl_file = join(controller_dir(mdir, world_model), 'best.tar')
+        rnn_file = world_model_file(mdir, world_model)
 
         assert exists(vae_file) and exists(rnn_file),\
-            "Either vae or mdrnn is untrained."
+            "Either vae or rnn is untrained."
 
         vae_state, rnn_state = [
             torch.load(fname, map_location={'cuda:0': str(device)})
             for fname in (vae_file, rnn_file)]
 
-        for m, s in (('VAE', vae_state), ('MDRNN', rnn_state)):
+        for m, s in (('VAE', vae_state), ('World model', rnn_state)):
             print("Loading {} at epoch {} "
                   "with test loss {}".format(
                       m, s['epoch'], s['precision']))
@@ -124,11 +134,12 @@ class RolloutGenerator(object):
         self.vae = VAE(3, LSIZE).to(device)
         self.vae.load_state_dict(vae_state['state_dict'])
 
-        self.mdrnn = MDRNNCell(LSIZE, ASIZE, RSIZE, 5).to(device)
-        self.mdrnn.load_state_dict(
-            {k.strip('_l0'): v for k, v in rnn_state['state_dict'].items()})
+        self.mdrnn = LatentDynamics(rnn_state, device)
+        assert self.mdrnn.latents == LSIZE, \
+            "world model latents ({}) != LSIZE ({})".format(
+                self.mdrnn.latents, LSIZE)
 
-        self.controller = Controller(LSIZE, RSIZE, ASIZE).to(device)
+        self.controller = Controller(LSIZE, self.mdrnn.summary_size, ASIZE).to(device)
 
         # load controller if it was previously saved
         if exists(ctrl_file):
@@ -150,15 +161,17 @@ class RolloutGenerator(object):
         corresponding action.
 
         :args obs: current observation (1 x 3 x 64 x 64) torch tensor
-        :args hidden: current hidden state (1 x 256) torch tensor
+        :args hidden: current recurrent state (see ``rollout``)
 
         :returns: (action, next_hidden)
             - action: 1D np array
-            - next_hidden (1 x 256) torch tensor
+            - next_hidden: recurrent state (only ``next_hidden[0]`` is used by
+              the controller, which is the LSTM hidden state for the baseline
+              and the Transformer belief vector for the Transformer model)
         """
         _, latent_mu, _ = self.vae(obs)
         action = self.controller(latent_mu, hidden[0])
-        _, _, _, _, _, next_hidden = self.mdrnn(action, latent_mu, hidden)
+        _, _, _, _, _, next_hidden = self.mdrnn.step(action, latent_mu, hidden)
         return action.squeeze().cpu().numpy(), next_hidden
 
     def rollout(self, params, render=False):
@@ -180,9 +193,7 @@ class RolloutGenerator(object):
         # This first render is required !
         self.env.render()
 
-        hidden = [
-            torch.zeros(1, RSIZE).to(self.device)
-            for _ in range(2)]
+        hidden = self.mdrnn.initial_hidden(1, self.device)
 
         cumulative = 0
         i = 0
