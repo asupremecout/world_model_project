@@ -29,6 +29,12 @@ parser.add_argument('--noreload', action='store_true',
                     help='Best model is not reloaded if specified')
 parser.add_argument('--nosamples', action='store_true',
                     help='Does not save samples during training if specified')
+parser.add_argument('--data', type=str, default='datasets/carracing',
+                    help='Root of the rollout dataset.')
+parser.add_argument('--num-workers', type=int, default=0,
+                    help='DataLoader worker processes. Keep 0 on Windows: the '
+                         "spawn start method re-imports this module and the "
+                         'loader deadlocks.')
 
 
 args = parser.parse_args()
@@ -55,14 +61,16 @@ transform_test = transforms.Compose([
     transforms.ToTensor(),
 ])
 
-dataset_train = RolloutObservationDataset('datasets/carracing',
+dataset_train = RolloutObservationDataset(args.data,
                                           transform_train, train=True)
-dataset_test = RolloutObservationDataset('datasets/carracing',
+dataset_test = RolloutObservationDataset(args.data,
                                          transform_test, train=False)
 train_loader = torch.utils.data.DataLoader(
-    dataset_train, batch_size=args.batch_size, shuffle=True, num_workers=0)
+    dataset_train, batch_size=args.batch_size, shuffle=True,
+    num_workers=args.num_workers)
 test_loader = torch.utils.data.DataLoader(
-    dataset_test, batch_size=args.batch_size, shuffle=True, num_workers=0)
+    dataset_test, batch_size=args.batch_size, shuffle=True,
+    num_workers=args.num_workers)
 
 
 model = VAE(3, LSIZE).to(device)

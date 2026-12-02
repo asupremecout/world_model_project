@@ -51,6 +51,8 @@ class Encoder(nn.Module): # pylint: disable=too-many-instance-attributes
         x = F.relu(self.conv2(x))
         x = F.relu(self.conv3(x))
         x = F.relu(self.conv4(x))
+        # reshape (not view): interpolated / channels-last inputs reach this
+        # point with non-contiguous strides, where view() would raise.
         x = x.reshape(x.size(0), -1)
 
         mu = self.fc_mu(x)

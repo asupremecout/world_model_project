@@ -26,14 +26,24 @@ parser.add_argument('--noreload', action='store_true',
                     help="Do not reload if specified.")
 parser.add_argument('--include_reward', action='store_true',
                     help="Add a reward modelisation term to the loss.")
+parser.add_argument('--data', type=str, default='datasets/carracing',
+                    help="Root of the rollout dataset.")
+parser.add_argument('--bsize', type=int, default=16, help="Batch size.")
+parser.add_argument('--seq-len', type=int, default=32,
+                    help="Subsequence length used for training.")
+parser.add_argument('--epochs', type=int, default=30, help="Number of epochs.")
+parser.add_argument('--num-workers', type=int, default=0,
+                    help="DataLoader worker processes. Keep 0 on Windows: the "
+                         "spawn start method re-imports this module and the "
+                         "loader deadlocks.")
 args = parser.parse_args()
 
 device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
 
 # constants
-BSIZE = 16
-SEQ_LEN = 32
-epochs = 30
+BSIZE = args.bsize
+SEQ_LEN = args.seq_len
+epochs = args.epochs
 
 # Loading VAE
 vae_file = join(args.logdir, 'vae', 'best.tar')
@@ -75,11 +85,11 @@ if exists(rnn_file) and not args.noreload:
 transform = transforms.Lambda(
     lambda x: np.transpose(x, (0, 3, 1, 2)) / 255)
 train_loader = DataLoader(
-    RolloutSequenceDataset('datasets/carracing', SEQ_LEN, transform, buffer_size=30),
-    batch_size=BSIZE, num_workers=0, shuffle=True)
+    RolloutSequenceDataset(args.data, SEQ_LEN, transform, buffer_size=30),
+    batch_size=BSIZE, num_workers=args.num_workers, shuffle=True)
 test_loader = DataLoader(
-    RolloutSequenceDataset('datasets/carracing', SEQ_LEN, transform, train=False, buffer_size=10),
-    batch_size=BSIZE, num_workers=0)
+    RolloutSequenceDataset(args.data, SEQ_LEN, transform, train=False, buffer_size=10),
+    batch_size=BSIZE, num_workers=args.num_workers)
 
 def to_latent(obs, next_obs):
     """ Transform observations to latent space.
@@ -93,15 +103,16 @@ def to_latent(obs, next_obs):
     """
     with torch.no_grad():
         obs, next_obs = [
-            f.upsample(x.view(-1, 3, SIZE, SIZE), size=RED_SIZE,
-                       mode='bilinear', align_corners=True).contiguous()
+            f.interpolate(x.reshape(-1, 3, SIZE, SIZE), size=RED_SIZE,
+                          mode='bilinear', align_corners=True)
             for x in (obs, next_obs)]
 
         (obs_mu, obs_logsigma), (next_obs_mu, next_obs_logsigma) = [
             vae(x)[1:] for x in (obs, next_obs)]
 
         latent_obs, latent_next_obs = [
-            (x_mu + x_logsigma.exp() * torch.randn_like(x_mu)).view(-1, SEQ_LEN, LSIZE)
+            (x_mu + x_logsigma.exp() * torch.randn_like(x_mu)).reshape(
+                -1, SEQ_LEN, LSIZE)
             for x_mu, x_logsigma in
             [(obs_mu, obs_logsigma), (next_obs_mu, next_obs_logsigma)]]
     return latent_obs, latent_next_obs
@@ -209,6 +220,10 @@ for e in range(epochs):
         cur_best = test_loss
     checkpoint_fname = join(rnn_dir, 'checkpoint.tar')
     save_checkpoint({
+        "arch": "mdrnn",
+        "config": {"latents": LSIZE, "actions": ASIZE,
+                   "hiddens": RSIZE, "gaussians": 5},
+        "summary_size": RSIZE,
         "state_dict": mdrnn.state_dict(),
         "optimizer": optimizer.state_dict(),
         'scheduler': scheduler.state_dict(),
