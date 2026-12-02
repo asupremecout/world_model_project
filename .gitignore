@@ -1,21 +1,23 @@
 # Python
 __pycache__/
 *.py[cod]
-*$py.class
 *.so
+.pytest_cache/
+.mypy_cache/
 
-# 训练产物与数据（体积大，不入库）
+# Datasets, experiment outputs and checkpoints (large, not tracked)
 datasets/
 exp*/
 logs/
 tmp/
-tmp_dream/
+tmp_*/
+runs/
 *.tar
 *.npz
 *.pth
 *.pt
 
-# 虚拟环境
+# Virtual environments
 venv/
 .venv/
 env/
