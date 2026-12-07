@@ -1,0 +1,121 @@
+:root {
+  --bg: #11130f;
+  --panel: #191c16;
+  --line: #2c3128;
+  --ink: #dfe3d6;
+  --muted: #8d9484;
+  --accent: #9ec35a;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--ink);
+  font: 13px/1.55 "Inter", "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+}
+
+main {
+  display: grid;
+  grid-template-columns: minmax(320px, 512px) minmax(300px, 400px);
+  gap: 28px;
+  justify-content: center;
+  align-items: start;
+  padding: 28px 20px 48px;
+}
+
+.stage { position: relative; }
+
+canvas#screen {
+  width: 100%;
+  height: auto;
+  aspect-ratio: 1;
+  display: block;
+  background: #0a0b08;
+  border: 1px solid var(--line);
+  image-rendering: pixelated;
+}
+
+.status {
+  position: absolute;
+  inset: auto 0 0 0;
+  padding: 8px 10px;
+  font: 12px ui-monospace, monospace;
+  color: var(--muted);
+  background: linear-gradient(transparent, rgba(10, 11, 8, .9));
+}
+.status.error { color: #d98b6a; }
+
+.panel h1 {
+  margin: 0 0 10px;
+  font-size: 17px;
+  font-weight: 600;
+  letter-spacing: .01em;
+}
+
+.panel h2 {
+  margin: 22px 0 6px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: .08em;
+}
+
+.panel h2 .dim { color: var(--line); }
+
+.note {
+  margin: 0 0 18px;
+  color: var(--muted);
+}
+
+.note.small { margin-top: 18px; font-size: 12px; }
+
+.row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.row label { color: var(--muted); }
+
+.row input[type="range"] {
+  flex: 1;
+  accent-color: var(--accent);
+}
+
+.row output {
+  font: 12px ui-monospace, monospace;
+  color: var(--ink);
+  min-width: 3.2em;
+  text-align: right;
+}
+
+canvas#latent, canvas#mixture {
+  width: 100%;
+  height: auto;
+  display: block;
+  background: #0d0f0b;
+  border: 1px solid var(--line);
+}
+
+dl.meta {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 4px 14px;
+  margin: 20px 0 0;
+  font: 12px ui-monospace, monospace;
+}
+
+dl.meta dt { color: var(--muted); }
+dl.meta dd { margin: 0; text-align: right; }
+
+.keys {
+  margin: 18px 0 0;
+  color: var(--muted);
+}
+
+@media (max-width: 780px) {
+  main { grid-template-columns: 1fr; }
+}

@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>World Models in the browser</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main>
+  <section class="stage">
+    <canvas id="screen" width="512" height="512"></canvas>
+    <div id="status" class="status">loading weights…</div>
+  </section>
+
+  <aside class="panel">
+    <h1>Dream driving</h1>
+    <p class="note">
+      VAE decodes 32 latent numbers into a 64×64 frame. The LSTM predicts the
+      next latent from the current one and the action. Nothing is pre-recorded:
+      every frame below is generated on your GPU.
+    </p>
+
+    <div class="row">
+      <label for="tau">temperature τ</label>
+      <input id="tau" type="range" min="0" max="1.5" step="0.05" value="0.5">
+      <output id="tauval">0.50</output>
+    </div>
+
+    <div class="row">
+      <label for="model">dynamics</label>
+      <select id="model">
+        <option value="lstm">LSTM + MDN</option>
+        <option value="transformer">Transformer</option>
+      </select>
+    </div>
+
+    <h2>latent z<sub>t</sub> <span class="dim">32</span></h2>
+    <canvas id="latent" width="320" height="90"></canvas>
+
+    <h2>mixture weights π <span class="dim">5</span></h2>
+    <canvas id="mixture" width="320" height="80"></canvas>
+
+    <dl class="meta">
+      <dt>frame</dt><dd id="frames">0</dd>
+      <dt>rate</dt><dd id="fps">–</dd>
+      <dt>reward r̂</dt><dd id="reward">–</dd>
+      <dt>done d̂</dt><dd id="done">–</dd>
+    </dl>
+
+    <p class="keys">
+      ↑ accelerate　↓ brake　← → steer　R reset　space pause
+    </p>
+    <p class="note small">
+      Weights come from the CarRacing-v0 reproduction in this repository
+      (20-track evaluation: 698.2). The controller is not part of the page —
+      you are the controller, and the world model is doing the driving.
+    </p>
+  </aside>
+</main>
+<script type="module" src="js/main.js?v=7"></script>
+</body>
+</html>

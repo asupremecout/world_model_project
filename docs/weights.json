@@ -1,0 +1,467 @@
+{
+ "tensors": [
+  {
+   "name": "vae.decoder.fc1.weight",
+   "shape": [
+    1024,
+    32
+   ],
+   "offset": 0,
+   "count": 32768
+  },
+  {
+   "name": "vae.decoder.fc1.bias",
+   "shape": [
+    1024
+   ],
+   "offset": 32768,
+   "count": 1024
+  },
+  {
+   "name": "vae.decoder.deconv1.weight",
+   "shape": [
+    1024,
+    128,
+    5,
+    5
+   ],
+   "offset": 33792,
+   "count": 3276800
+  },
+  {
+   "name": "vae.decoder.deconv1.bias",
+   "shape": [
+    128
+   ],
+   "offset": 3310592,
+   "count": 128
+  },
+  {
+   "name": "vae.decoder.deconv2.weight",
+   "shape": [
+    128,
+    64,
+    5,
+    5
+   ],
+   "offset": 3310720,
+   "count": 204800
+  },
+  {
+   "name": "vae.decoder.deconv2.bias",
+   "shape": [
+    64
+   ],
+   "offset": 3515520,
+   "count": 64
+  },
+  {
+   "name": "vae.decoder.deconv3.weight",
+   "shape": [
+    64,
+    32,
+    6,
+    6
+   ],
+   "offset": 3515584,
+   "count": 73728
+  },
+  {
+   "name": "vae.decoder.deconv3.bias",
+   "shape": [
+    32
+   ],
+   "offset": 3589312,
+   "count": 32
+  },
+  {
+   "name": "vae.decoder.deconv4.weight",
+   "shape": [
+    32,
+    3,
+    6,
+    6
+   ],
+   "offset": 3589344,
+   "count": 3456
+  },
+  {
+   "name": "vae.decoder.deconv4.bias",
+   "shape": [
+    3
+   ],
+   "offset": 3592800,
+   "count": 3
+  },
+  {
+   "name": "rnn.weight_ih",
+   "shape": [
+    1024,
+    35
+   ],
+   "offset": 3592803,
+   "count": 35840
+  },
+  {
+   "name": "rnn.weight_hh",
+   "shape": [
+    1024,
+    256
+   ],
+   "offset": 3628643,
+   "count": 262144
+  },
+  {
+   "name": "rnn.bias_ih",
+   "shape": [
+    1024
+   ],
+   "offset": 3890787,
+   "count": 1024
+  },
+  {
+   "name": "rnn.bias_hh",
+   "shape": [
+    1024
+   ],
+   "offset": 3891811,
+   "count": 1024
+  },
+  {
+   "name": "gmm_linear.weight",
+   "shape": [
+    327,
+    256
+   ],
+   "offset": 3892835,
+   "count": 83712
+  },
+  {
+   "name": "gmm_linear.bias",
+   "shape": [
+    327
+   ],
+   "offset": 3976547,
+   "count": 327
+  },
+  {
+   "name": "tf.pos_embed",
+   "shape": [
+    1,
+    32,
+    192
+   ],
+   "offset": 3976874,
+   "count": 6144
+  },
+  {
+   "name": "tf.token_embed.weight",
+   "shape": [
+    192,
+    35
+   ],
+   "offset": 3983018,
+   "count": 6720
+  },
+  {
+   "name": "tf.token_embed.bias",
+   "shape": [
+    192
+   ],
+   "offset": 3989738,
+   "count": 192
+  },
+  {
+   "name": "tf.ln_f.weight",
+   "shape": [
+    192
+   ],
+   "offset": 3989930,
+   "count": 192
+  },
+  {
+   "name": "tf.ln_f.bias",
+   "shape": [
+    192
+   ],
+   "offset": 3990122,
+   "count": 192
+  },
+  {
+   "name": "tf.gmm_linear.weight",
+   "shape": [
+    325,
+    192
+   ],
+   "offset": 3990314,
+   "count": 62400
+  },
+  {
+   "name": "tf.gmm_linear.bias",
+   "shape": [
+    325
+   ],
+   "offset": 4052714,
+   "count": 325
+  },
+  {
+   "name": "tf.reward_linear.weight",
+   "shape": [
+    1,
+    192
+   ],
+   "offset": 4053039,
+   "count": 192
+  },
+  {
+   "name": "tf.reward_linear.bias",
+   "shape": [
+    1
+   ],
+   "offset": 4053231,
+   "count": 1
+  },
+  {
+   "name": "tf.terminal_linear.weight",
+   "shape": [
+    1,
+    192
+   ],
+   "offset": 4053232,
+   "count": 192
+  },
+  {
+   "name": "tf.terminal_linear.bias",
+   "shape": [
+    1
+   ],
+   "offset": 4053424,
+   "count": 1
+  },
+  {
+   "name": "tf.summary_linear.weight",
+   "shape": [
+    256,
+    192
+   ],
+   "offset": 4053425,
+   "count": 49152
+  },
+  {
+   "name": "tf.summary_linear.bias",
+   "shape": [
+    256
+   ],
+   "offset": 4102577,
+   "count": 256
+  },
+  {
+   "name": "tf.blocks.0.ln1.weight",
+   "shape": [
+    192
+   ],
+   "offset": 4102833,
+   "count": 192
+  },
+  {
+   "name": "tf.blocks.0.ln1.bias",
+   "shape": [
+    192
+   ],
+   "offset": 4103025,
+   "count": 192
+  },
+  {
+   "name": "tf.blocks.0.attn.qkv.weight",
+   "shape": [
+    576,
+    192
+   ],
+   "offset": 4103217,
+   "count": 110592
+  },
+  {
+   "name": "tf.blocks.0.attn.qkv.bias",
+   "shape": [
+    576
+   ],
+   "offset": 4213809,
+   "count": 576
+  },
+  {
+   "name": "tf.blocks.0.attn.proj.weight",
+   "shape": [
+    192,
+    192
+   ],
+   "offset": 4214385,
+   "count": 36864
+  },
+  {
+   "name": "tf.blocks.0.attn.proj.bias",
+   "shape": [
+    192
+   ],
+   "offset": 4251249,
+   "count": 192
+  },
+  {
+   "name": "tf.blocks.0.ln2.weight",
+   "shape": [
+    192
+   ],
+   "offset": 4251441,
+   "count": 192
+  },
+  {
+   "name": "tf.blocks.0.ln2.bias",
+   "shape": [
+    192
+   ],
+   "offset": 4251633,
+   "count": 192
+  },
+  {
+   "name": "tf.blocks.0.mlp.0.weight",
+   "shape": [
+    768,
+    192
+   ],
+   "offset": 4251825,
+   "count": 147456
+  },
+  {
+   "name": "tf.blocks.0.mlp.0.bias",
+   "shape": [
+    768
+   ],
+   "offset": 4399281,
+   "count": 768
+  },
+  {
+   "name": "tf.blocks.0.mlp.2.weight",
+   "shape": [
+    192,
+    768
+   ],
+   "offset": 4400049,
+   "count": 147456
+  },
+  {
+   "name": "tf.blocks.0.mlp.2.bias",
+   "shape": [
+    192
+   ],
+   "offset": 4547505,
+   "count": 192
+  },
+  {
+   "name": "tf.blocks.1.ln1.weight",
+   "shape": [
+    192
+   ],
+   "offset": 4547697,
+   "count": 192
+  },
+  {
+   "name": "tf.blocks.1.ln1.bias",
+   "shape": [
+    192
+   ],
+   "offset": 4547889,
+   "count": 192
+  },
+  {
+   "name": "tf.blocks.1.attn.qkv.weight",
+   "shape": [
+    576,
+    192
+   ],
+   "offset": 4548081,
+   "count": 110592
+  },
+  {
+   "name": "tf.blocks.1.attn.qkv.bias",
+   "shape": [
+    576
+   ],
+   "offset": 4658673,
+   "count": 576
+  },
+  {
+   "name": "tf.blocks.1.attn.proj.weight",
+   "shape": [
+    192,
+    192
+   ],
+   "offset": 4659249,
+   "count": 36864
+  },
+  {
+   "name": "tf.blocks.1.attn.proj.bias",
+   "shape": [
+    192
+   ],
+   "offset": 4696113,
+   "count": 192
+  },
+  {
+   "name": "tf.blocks.1.ln2.weight",
+   "shape": [
+    192
+   ],
+   "offset": 4696305,
+   "count": 192
+  },
+  {
+   "name": "tf.blocks.1.ln2.bias",
+   "shape": [
+    192
+   ],
+   "offset": 4696497,
+   "count": 192
+  },
+  {
+   "name": "tf.blocks.1.mlp.0.weight",
+   "shape": [
+    768,
+    192
+   ],
+   "offset": 4696689,
+   "count": 147456
+  },
+  {
+   "name": "tf.blocks.1.mlp.0.bias",
+   "shape": [
+    768
+   ],
+   "offset": 4844145,
+   "count": 768
+  },
+  {
+   "name": "tf.blocks.1.mlp.2.weight",
+   "shape": [
+    192,
+    768
+   ],
+   "offset": 4844913,
+   "count": 147456
+  },
+  {
+   "name": "tf.blocks.1.mlp.2.bias",
+   "shape": [
+    192
+   ],
+   "offset": 4992369,
+   "count": 192
+  }
+ ],
+ "meta": {
+  "bytes": 19970244,
+  "params": 4992561,
+  "latent": 32,
+  "hidden": 256,
+  "actions": 3,
+  "gaussians": 5
+ }
+}

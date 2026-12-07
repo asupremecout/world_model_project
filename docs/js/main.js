@@ -1,0 +1,804 @@
+// Dream driving: VAE decoder + LSTM dynamics, both on WebGPU.
+//
+// Per frame:
+//   action + z_t  ->  LSTM  ->  327 numbers  ->  sample z_{t+1}  ->  decoder  ->  frame
+// The loop is intentionally serial: every number on screen comes from the
+// weights and from what you pressed last frame.
+
+const LATENT = 32;
+const HIDDEN = 256;
+const ACTIONS = 3;
+const GAUSS = 5;
+// bumped together with the script tag in index.html so a reload picks up
+// edited shaders instead of the browser cache
+const V = '?v=7';
+
+const statusEl = document.getElementById('status');
+const canvas = document.getElementById('screen');
+const latentCanvas = document.getElementById('latent');
+const mixtureCanvas = document.getElementById('mixture');
+
+const ui = {
+  tau: document.getElementById('tau'),
+  model: document.getElementById('model'),
+  tauval: document.getElementById('tauval'),
+  frames: document.getElementById('frames'),
+  fps: document.getElementById('fps'),
+  reward: document.getElementById('reward'),
+  done: document.getElementById('done'),
+};
+
+const keys = new Set();
+let paused = false;
+let frameCount = 0;
+let lastTick = performance.now();
+let fpsAvg = 0;
+
+const zState = new Float32Array(LATENT);   // current latent
+const xState = new Float32Array(LATENT + ACTIONS); // [action, z] as the LSTM expects
+
+function setStatus(text, isError = false) {
+  statusEl.textContent = text;
+  statusEl.classList.toggle('error', isError);
+}
+
+// ---------------------------------------------------------------- shaders
+
+async function loadShader(device, path, label) {
+  const res = await fetch(path + V);
+  if (!res.ok) throw new Error(`cannot load ${path}`);
+  const code = await res.text();
+  return device.createShaderModule({ code, label });
+}
+
+async function buildPipelines(device) {
+  const matvec = await loadShader(device, 'shaders/matvec.wgsl', 'matvec');
+  const deconv = await loadShader(device, 'shaders/deconv.wgsl', 'deconv');
+  const lstm = await loadShader(device, 'shaders/lstm.wgsl', 'lstm');
+  const matmul = await loadShader(device, 'shaders/matmul.wgsl', 'matmul');
+  const ln = await loadShader(device, 'shaders/ln.wgsl', 'ln');
+  const embed = await loadShader(device, 'shaders/embed.wgsl', 'embed');
+  const attnScores = await loadShader(device, 'shaders/attn_scores.wgsl', 'attn_scores');
+  const attnCtx = await loadShader(device, 'shaders/attn_ctx.wgsl', 'attn_ctx');
+  const pack = await loadShader(device, 'shaders/pack.wgsl', 'pack');
+  const blit = await loadShader(device, 'shaders/blit.wgsl', 'blit');
+
+  return {
+    matvec: device.createComputePipeline({ layout: 'auto', compute: { module: matvec, entryPoint: 'main' } }),
+    deconv: device.createComputePipeline({ layout: 'auto', compute: { module: deconv, entryPoint: 'main' } }),
+    lstm: device.createComputePipeline({ layout: 'auto', compute: { module: lstm, entryPoint: 'main' } }),
+    matmul: device.createComputePipeline({ layout: 'auto', compute: { module: matmul, entryPoint: 'main' } }),
+    ln: device.createComputePipeline({ layout: 'auto', compute: { module: ln, entryPoint: 'main' } }),
+    embed: device.createComputePipeline({ layout: 'auto', compute: { module: embed, entryPoint: 'main' } }),
+    attnScores: device.createComputePipeline({ layout: 'auto', compute: { module: attnScores, entryPoint: 'main' } }),
+    attnCtx: device.createComputePipeline({ layout: 'auto', compute: { module: attnCtx, entryPoint: 'main' } }),
+    pack: device.createComputePipeline({ layout: 'auto', compute: { module: pack, entryPoint: 'main' } }),
+    blit: device.createRenderPipeline({
+      layout: 'auto',
+      vertex: { module: blit, entryPoint: 'vs' },
+      fragment: { module: blit, entryPoint: 'fs', targets: [{ format: 'bgra8unorm' }] },
+      primitive: { topology: 'triangle-list' },
+    }),
+  };
+}
+
+// ---------------------------------------------------------------- buffers
+
+function storageBuffer(device, floats, label) {
+  const buf = device.createBuffer({
+    size: Math.max(16, Math.ceil(floats * 4 / 16) * 16),
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
+    label,
+  });
+  return buf;
+}
+
+function uniformBuffer(device, dataU32, label) {
+  const buf = device.createBuffer({
+    size: Math.max(16, Math.ceil(dataU32.length * 4 / 16) * 16),
+    usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    label,
+  });
+  device.queue.writeBuffer(buf, 0, new Uint32Array(dataU32));
+  return buf;
+}
+
+// ---------------------------------------------------------------- weights
+
+async function loadWeights(device) {
+  const makeTensor = (data, label) => {
+    const buf = device.createBuffer({
+      size: Math.max(16, Math.ceil(data.byteLength / 16) * 16),
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+      label,
+    });
+    device.queue.writeBuffer(buf, 0, data);
+    return buf;
+  };
+
+  try {
+    const res = await fetch('weights.json' + V);
+    if (!res.ok) throw new Error('missing weights.json');
+    const manifest = await res.json();
+    const bin = await (await fetch('weights.bin' + V)).arrayBuffer();
+    const index = new Map();
+    for (const t of manifest.tensors) {
+      // one buffer per tensor: storage binding offsets are not used, so no
+      // 256-byte alignment constraints to worry about
+      const bytes = new Float32Array(bin, t.offset * 4, t.count);
+      index.set(t.name, { buffer: makeTensor(bytes, t.name), count: t.count, shape: t.shape });
+    }
+    return { index, real: true };
+  } catch (err) {
+    const shapes = {
+      'vae.decoder.fc1.weight': [1024, 32],
+      'vae.decoder.fc1.bias': [1024],
+      'vae.decoder.deconv1.weight': [1024, 128, 5, 5],
+      'vae.decoder.deconv1.bias': [128],
+      'vae.decoder.deconv2.weight': [128, 64, 5, 5],
+      'vae.decoder.deconv2.bias': [64],
+      'vae.decoder.deconv3.weight': [64, 32, 6, 6],
+      'vae.decoder.deconv3.bias': [32],
+      'vae.decoder.deconv4.weight': [32, 3, 6, 6],
+      'vae.decoder.deconv4.bias': [3],
+      'rnn.weight_ih': [1024, 35],
+      'rnn.bias_ih': [1024],
+      'rnn.weight_hh': [1024, 256],
+      'rnn.bias_hh': [1024],
+      'gmm_linear.weight': [327, 256],
+      'gmm_linear.bias': [327],
+    };
+    const index = new Map();
+    for (const [name, shape] of Object.entries(shapes)) {
+      const count = shape.reduce((a, b) => a * b, 1);
+      const data = new Float32Array(count);
+      for (let i = 0; i < count; i += 1) data[i] = (Math.random() - 0.5) * 0.08;
+      index.set(name, { buffer: makeTensor(data, name), count, shape });
+    }
+    return { index, real: false, error: err };
+  }
+}
+
+function weightSlice(weights, name) {
+  const t = weights.index.get(name);
+  if (!t) throw new Error(`missing tensor ${name}`);
+  return t;
+}
+
+// ---------------------------------------------------------------- model
+
+function createModel(device, pipelines, weights) {
+  const b = (n, label) => storageBuffer(device, n, label);
+
+  const bufs = {
+    z: b(LATENT, 'z'),
+    x: b(LATENT + ACTIONS, 'x'),
+    h: b(HIDDEN, 'h'),
+    cA: b(HIDDEN, 'cA'),
+    cB: b(HIDDEN, 'cB'),
+    gIh: b(4 * HIDDEN, 'gIh'),
+    gHh: b(4 * HIDDEN, 'gHh'),
+    logits: b(2 * LATENT * GAUSS + GAUSS + 2, 'logits'),
+    fc1: b(1024, 'fc1'),
+    d1: b(128 * 5 * 5, 'd1'),
+    d2: b(64 * 13 * 13, 'd2'),
+    d3: b(32 * 30 * 30, 'd3'),
+    d4: b(3 * 64 * 64, 'd4'),
+  };
+
+  const texture = device.createTexture({
+    size: [64, 64],
+    format: 'rgba8unorm',
+    usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
+  });
+
+  const sampler = device.createSampler({ magFilter: 'nearest', minFilter: 'nearest' });
+
+  const matvec = (xBuf, wName, bName, yBuf, nIn, nOut, act) => {
+    const w = weightSlice(weights, wName);
+    const bias = weightSlice(weights, bName);
+    const ub = uniformBuffer(device, [nIn, nOut, act, 0], `u-${wName}`);
+    const bg = device.createBindGroup({
+      layout: pipelines.matvec.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: ub } },
+        { binding: 1, resource: { buffer: xBuf } },
+        { binding: 2, resource: { buffer: w.buffer } },
+        { binding: 3, resource: { buffer: bias.buffer } },
+        { binding: 4, resource: { buffer: yBuf } },
+      ],
+    });
+    return { bg, count: nOut, kind: 'matvec' };
+  };
+
+  const deconv = (xBuf, wName, bName, yBuf, cfg) => {
+    const w = weightSlice(weights, wName);
+    const bias = weightSlice(weights, bName);
+    const ub = uniformBuffer(device, [
+      cfg.inC, cfg.outC, cfg.inH, cfg.inW,
+      cfg.outH, cfg.outW, cfg.k, cfg.stride,
+      cfg.act, 0, 0, 0,
+    ], `u-${wName}`);
+    const bg = device.createBindGroup({
+      layout: pipelines.deconv.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: ub } },
+        { binding: 1, resource: { buffer: xBuf } },
+        { binding: 2, resource: { buffer: w.buffer } },
+        { binding: 3, resource: { buffer: bias.buffer } },
+        { binding: 4, resource: { buffer: yBuf } },
+      ],
+    });
+    return { bg, count: cfg.outC * cfg.outH * cfg.outW, kind: 'deconv' };
+  };
+
+  const gmm = matvec(bufs.h, 'gmm_linear.weight', 'gmm_linear.bias', bufs.logits, HIDDEN, 2 * LATENT * GAUSS + GAUSS + 2, 0);
+  const ih = matvec(bufs.x, 'rnn.weight_ih', 'rnn.bias_ih', bufs.gIh, LATENT + ACTIONS, 4 * HIDDEN, 0);
+  const hh = matvec(bufs.h, 'rnn.weight_hh', 'rnn.bias_hh', bufs.gHh, HIDDEN, 4 * HIDDEN, 0);
+
+  const lstmUniform = uniformBuffer(device, [HIDDEN, 0, 0, 0], 'u-lstm');
+
+  // The LSTM writes c in place, so two buffers are used alternately.
+  const lstmBindings = (cin, cout) => device.createBindGroup({
+    layout: pipelines.lstm.getBindGroupLayout(0),
+    entries: [
+      { binding: 0, resource: { buffer: lstmUniform } },
+      { binding: 1, resource: { buffer: bufs.gIh } },
+      { binding: 2, resource: { buffer: bufs.gHh } },
+      { binding: 3, resource: { buffer: cin } },
+      { binding: 4, resource: { buffer: cout } },
+      { binding: 5, resource: { buffer: bufs.h } },
+    ],
+  });
+  const lstmAB = lstmBindings(bufs.cA, bufs.cB);
+  const lstmBA = lstmBindings(bufs.cB, bufs.cA);
+
+  const decode = [
+    matvec(bufs.z, 'vae.decoder.fc1.weight', 'vae.decoder.fc1.bias', bufs.fc1, LATENT, 1024, 1),
+    deconv(bufs.fc1, 'vae.decoder.deconv1.weight', 'vae.decoder.deconv1.bias', bufs.d1,
+      { inC: 1024, outC: 128, inH: 1, inW: 1, outH: 5, outW: 5, k: 5, stride: 2, act: 1 }),
+    deconv(bufs.d1, 'vae.decoder.deconv2.weight', 'vae.decoder.deconv2.bias', bufs.d2,
+      { inC: 128, outC: 64, inH: 5, inW: 5, outH: 13, outW: 13, k: 5, stride: 2, act: 1 }),
+    deconv(bufs.d2, 'vae.decoder.deconv3.weight', 'vae.decoder.deconv3.bias', bufs.d3,
+      { inC: 64, outC: 32, inH: 13, inW: 13, outH: 30, outW: 30, k: 6, stride: 2, act: 1 }),
+    deconv(bufs.d3, 'vae.decoder.deconv4.weight', 'vae.decoder.deconv4.bias', bufs.d4,
+      { inC: 32, outC: 3, inH: 30, inW: 30, outH: 64, outW: 64, k: 6, stride: 2, act: 2 }),
+  ];
+
+  const packBg = device.createBindGroup({
+    layout: pipelines.pack.getBindGroupLayout(0),
+    entries: [
+      { binding: 0, resource: { buffer: bufs.d4 } },
+      { binding: 1, resource: texture.createView() },
+    ],
+  });
+
+  const blitBg = device.createBindGroup({
+    layout: pipelines.blit.getBindGroupLayout(0),
+    entries: [
+      { binding: 0, resource: texture.createView() },
+      { binding: 1, resource: sampler },
+    ],
+  });
+
+  const staging = device.createBuffer({
+    size: 4 * (2 * LATENT * GAUSS + GAUSS + 2),
+    usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+    label: 'staging',
+  });
+
+  return { bufs, texture, decode, ih, hh, gmm, lstmAB, lstmBA, packBg, blitBg, staging, sampler };
+}
+
+// ---------------------------------------------------------------- transformer
+
+const TF = { n: 32, d: 192, heads: 4, hdim: 48, ff: 768, out: 325 + 2 };
+
+function createTransformer(device, pipelines, weights) {
+  const b = (n, label) => storageBuffer(device, n, label);
+  const bufs = {
+    tok: b(TF.n * 35, 'tf-tok'),
+    x: b(TF.n * TF.d, 'tf-x'),
+    ln: b(TF.n * TF.d, 'tf-ln'),
+    qkv: b(TF.n * 3 * TF.d, 'tf-qkv'),
+    att: b(TF.heads * TF.n * TF.n, 'tf-att'),
+    ctx: b(TF.n * TF.d, 'tf-ctx'),
+    ff: b(TF.n * TF.ff, 'tf-ff'),
+    out: b(TF.out, 'tf-out'),
+  };
+
+  const uni = () => device.createBuffer({
+    size: 32,
+    usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+  });
+
+  const bind = (pipeline, entries) => device.createBindGroup({
+    layout: pipeline.getBindGroupLayout(0),
+    entries,
+  });
+
+  // generic op: uniform buffer written every step, fixed bind group
+  const op = (pipeline, uniBuf, bg, count, fill, wg = 64) => ({
+    pipeline, bg, uni: uniBuf, count, fill, wg,
+  });
+
+  const ops = [];
+
+  // token embedding
+  {
+    const u = uni();
+    const bg = bind(pipelines.embed, [
+      { binding: 0, resource: { buffer: u } },
+      { binding: 1, resource: { buffer: bufs.tok } },
+      { binding: 2, resource: { buffer: weights.index.get('tf.token_embed.weight').buffer } },
+      { binding: 3, resource: { buffer: weights.index.get('tf.token_embed.bias').buffer } },
+      { binding: 4, resource: { buffer: weights.index.get('tf.pos_embed').buffer } },
+      { binding: 5, resource: { buffer: bufs.x } },
+    ]);
+    ops.push(op(pipelines.embed, u, bg, (n) => n * TF.d, (buf, n) => {
+      device.queue.writeBuffer(buf, 0, new Uint32Array([n, TF.d, 35, 0, 0, 0, 0, 0]));
+    }));
+  }
+
+  const mat = (xBuf, wName, bName, yBuf, nIn, nOut, act, residual) => {
+    const u = uni();
+    const bg = bind(pipelines.matmul, [
+      { binding: 0, resource: { buffer: u } },
+      { binding: 1, resource: { buffer: xBuf } },
+      { binding: 2, resource: { buffer: weights.index.get(wName).buffer } },
+      { binding: 3, resource: { buffer: weights.index.get(bName).buffer } },
+      { binding: 4, resource: { buffer: yBuf } },
+    ]);
+    return op(pipelines.matmul, u, bg, (n) => n * nOut, (buf, n) => {
+      device.queue.writeBuffer(buf, 0, new Uint32Array([
+        nIn, nOut, n, act, 0, 0, residual, 0]));
+    });
+  };
+
+  const lnOp = (xBuf, yBuf, wName, bName) => {
+    const u = uni();
+    const bg = bind(pipelines.ln, [
+      { binding: 0, resource: { buffer: u } },
+      { binding: 1, resource: { buffer: xBuf } },
+      { binding: 2, resource: { buffer: weights.index.get(wName).buffer } },
+      { binding: 3, resource: { buffer: weights.index.get(bName).buffer } },
+      { binding: 4, resource: { buffer: yBuf } },
+    ]);
+    return op(pipelines.ln, u, bg, (n) => n, (buf, n) => {
+      const raw = new ArrayBuffer(32);
+      const u32 = new Uint32Array(raw);
+      const f32 = new Float32Array(raw);
+      u32[0] = TF.d;
+      u32[1] = n;
+      u32[2] = 0;
+      u32[3] = 0;
+      f32[4] = 1e-5;
+      device.queue.writeBuffer(buf, 0, raw);
+    }, 32);
+  };
+
+  const attnOps = () => {
+    const u1 = uni();
+    const bg1 = bind(pipelines.attnScores, [
+      { binding: 0, resource: { buffer: u1 } },
+      { binding: 1, resource: { buffer: bufs.qkv } },
+      { binding: 2, resource: { buffer: bufs.att } },
+    ]);
+    const u2 = uni();
+    const bg2 = bind(pipelines.attnCtx, [
+      { binding: 0, resource: { buffer: u2 } },
+      { binding: 1, resource: { buffer: bufs.qkv } },
+      { binding: 2, resource: { buffer: bufs.att } },
+      { binding: 3, resource: { buffer: bufs.ctx } },
+    ]);
+    const fill = (buf, n) => device.queue.writeBuffer(buf, 0, new Uint32Array([
+      n, TF.heads, TF.hdim, TF.d, n, 0, 0, 0]));
+    return [
+      op(pipelines.attnScores, u1, bg1, (n) => TF.heads * n, fill, 32),
+      op(pipelines.attnCtx, u2, bg2, (n) => n * TF.d, fill),
+    ];
+  };
+
+  for (let i = 0; i < 2; i += 1) {
+    const p = `tf.blocks.${i}.`;
+    ops.push(lnOp(bufs.x, bufs.ln, p + 'ln1.weight', p + 'ln1.bias'));
+    ops.push(mat(bufs.ln, p + 'attn.qkv.weight', p + 'attn.qkv.bias', bufs.qkv,
+      TF.d, 3 * TF.d, 0, 0));
+    ops.push(...attnOps());
+    ops.push(mat(bufs.ctx, p + 'attn.proj.weight', p + 'attn.proj.bias', bufs.x,
+      TF.d, TF.d, 0, 1));
+    ops.push(lnOp(bufs.x, bufs.ln, p + 'ln2.weight', p + 'ln2.bias'));
+    ops.push(mat(bufs.ln, p + 'mlp.0.weight', p + 'mlp.0.bias', bufs.ff,
+      TF.d, TF.ff, 2, 0));
+    ops.push(mat(bufs.ff, p + 'mlp.2.weight', p + 'mlp.2.bias', bufs.x,
+      TF.ff, TF.d, 0, 1));
+  }
+  ops.push(lnOp(bufs.x, bufs.ln, 'tf.ln_f.weight', 'tf.ln_f.bias'));
+
+  // heads read only the newest token, at row n-1, and write into one buffer at
+  // three different offsets
+  const head = (wName, bName, nOut, yOff) => {
+    const u = uni();
+    const bg = bind(pipelines.matmul, [
+      { binding: 0, resource: { buffer: u } },
+      { binding: 1, resource: { buffer: bufs.ln } },
+      { binding: 2, resource: { buffer: weights.index.get(wName).buffer } },
+      { binding: 3, resource: { buffer: weights.index.get(bName).buffer } },
+      { binding: 4, resource: { buffer: bufs.out } },
+    ]);
+    return op(pipelines.matmul, u, bg, () => nOut, (buf, n) => {
+      device.queue.writeBuffer(buf, 0, new Uint32Array([
+        TF.d, nOut, 1, 0, (n - 1) * TF.d, yOff, 0, 0]));
+    });
+  };
+
+  const forward = [
+    head('tf.gmm_linear.weight', 'tf.gmm_linear.bias', 325, 0),
+    head('tf.reward_linear.weight', 'tf.reward_linear.bias', 1, 325),
+    head('tf.terminal_linear.weight', 'tf.terminal_linear.bias', 1, 326),
+  ];
+
+  return { bufs, ops, forward, tok: new Float32Array(TF.n * 35) };
+}
+
+
+
+function sampleLatent(raw, tau, softplus) {
+  const mus = raw.subarray(0, LATENT * GAUSS);
+  const logsigma = raw.subarray(LATENT * GAUSS, 2 * LATENT * GAUSS);
+  const piRaw = raw.subarray(2 * LATENT * GAUSS, 2 * LATENT * GAUSS + GAUSS);
+  const reward = raw[2 * LATENT * GAUSS + GAUSS];
+  const doneLogit = raw[2 * LATENT * GAUSS + GAUSS + 1];
+
+  let maxPi = -Infinity;
+  for (let k = 0; k < GAUSS; k += 1) maxPi = Math.max(maxPi, piRaw[k]);
+  let sum = 0;
+  const pi = new Float32Array(GAUSS);
+  for (let k = 0; k < GAUSS; k += 1) {
+    pi[k] = Math.exp(piRaw[k] - maxPi);
+    sum += pi[k];
+  }
+  for (let k = 0; k < GAUSS; k += 1) pi[k] /= sum;
+
+  let u = Math.random();
+  let pick = GAUSS - 1;
+  for (let k = 0; k < GAUSS; k += 1) {
+    u -= pi[k];
+    if (u <= 0) { pick = k; break; }
+  }
+
+  const z = new Float32Array(LATENT);
+  for (let i = 0; i < LATENT; i += 1) {
+    const mu = mus[pick * LATENT + i];
+    const rawSigma = logsigma[pick * LATENT + i];
+    const sigma = softplus ? Math.log(1 + Math.exp(rawSigma)) + 1e-4 : Math.exp(rawSigma);
+    // Box-Muller
+    const u1 = Math.max(Math.random(), 1e-7);
+    const u2 = Math.random();
+    const eps = Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * u2);
+    z[i] = mu + tau * sigma * eps;
+  }
+
+  return { z, pi, reward, done: 1 / (1 + Math.exp(-doneLogit)) };
+}
+
+// ---------------------------------------------------------------- panels
+
+function drawBars(canvasEl, values, opts = {}) {
+  const ctx = canvasEl.getContext('2d');
+  const w = canvasEl.width;
+  const h = canvasEl.height;
+  ctx.clearRect(0, 0, w, h);
+  const n = values.length;
+  const gap = opts.gap ?? 1;
+  const bw = (w - gap * (n - 1)) / n;
+
+  let lo = -1;
+  let hi = 1;
+  if (opts.unit) { lo = 0; hi = 1; }
+  else {
+    let m = 0;
+    for (const v of values) m = Math.max(m, Math.abs(v));
+    lo = -m;
+    hi = m;
+  }
+  const span = Math.max(hi - lo, 1e-6);
+
+  for (let i = 0; i < n; i += 1) {
+    const v = values[i];
+    const norm = (v - lo) / span;
+    const bh = Math.max(1, norm * h);
+    const x = i * (bw + gap);
+    if (opts.unit) {
+      ctx.fillStyle = '#9ec35a';
+      ctx.fillRect(x, h - bh, bw, bh);
+    } else {
+      const zero = h * (hi / span);
+      ctx.fillStyle = v >= 0 ? '#9ec35a' : '#d98b6a';
+      ctx.fillRect(x, Math.min(zero, h - bh), bw, Math.abs(bh - zero));
+    }
+  }
+}
+
+// ---------------------------------------------------------------- input
+
+const ACTION_KEYS = {
+  ArrowUp: 'up', KeyW: 'up',
+  ArrowDown: 'down', KeyS: 'down',
+  ArrowLeft: 'left', KeyA: 'left',
+  ArrowRight: 'right', KeyD: 'right',
+};
+
+function readAction() {
+  const a = new Float32Array(ACTIONS);
+  if (keys.has('left')) a[0] = -1;
+  if (keys.has('right')) a[0] = 1;
+  if (keys.has('up')) a[1] = 1;
+  if (keys.has('down')) a[2] = 0.8;
+  return a;
+}
+
+// ---------------------------------------------------------------- main
+
+async function run() {
+  setStatus('starting WebGPU…');
+  if (!navigator.gpu) {
+    setStatus('WebGPU not available in this browser', true);
+    return;
+  }
+  const adapter = await navigator.gpu.requestAdapter();
+  if (!adapter) {
+    setStatus('no GPU adapter', true);
+    return;
+  }
+  const device = await adapter.requestDevice();
+  device.lost.then((info) => setStatus(`device lost: ${info.message}`, true));
+  device.addEventListener('uncapturederror', (e) => {
+    console.error(e.error);
+    setStatus(`gpu error: ${e.error.message}`, true);
+  });
+
+  setStatus('compiling shaders…');
+  const pipelines = await buildPipelines(device);
+  setStatus('loading weights…');
+  const weights = await loadWeights(device);
+  const model = createModel(device, pipelines, weights);
+  const tf = weights.index.has('tf.pos_embed')
+    ? createTransformer(device, pipelines, weights) : null;
+  const hist = [];
+  let useTransformer = !!tf && new URLSearchParams(location.search).get('model') === 'transformer';
+
+  setStatus(weights.real
+    ? `ready · ${(weights.index.size)} tensors`
+    : 'no exported weights yet — running with random numbers', !weights.real);
+
+  const context = canvas.getContext('webgpu');
+  const format = navigator.gpu.getPreferredCanvasFormat();
+  context.configure({ device, format, alphaMode: 'opaque' });
+
+  // starting latent: a seed that decodes to a driving frame, otherwise noise
+  let seeds = null;
+  try {
+    const res = await fetch('seeds.json' + V);
+    if (res.ok) seeds = (await res.json()).seeds;
+  } catch (err) { /* optional file */ }
+  let seedIndex = 0;
+
+  function applySeed() {
+    if (seeds && seeds.length) {
+      const s = seeds[seedIndex % seeds.length];
+      for (let i = 0; i < LATENT; i += 1) zState[i] = s[i];
+    } else {
+      for (let i = 0; i < LATENT; i += 1) {
+        const u1 = Math.max(Math.random(), 1e-7);
+        const u2 = Math.random();
+        zState[i] = Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * u2);
+      }
+    }
+    device.queue.writeBuffer(model.bufs.z, 0, zState);
+  }
+  function resetState() {
+    applySeed();
+    device.queue.writeBuffer(model.bufs.h, 0, new Float32Array(HIDDEN));
+    device.queue.writeBuffer(model.bufs.cA, 0, new Float32Array(HIDDEN));
+    device.queue.writeBuffer(model.bufs.cB, 0, new Float32Array(HIDDEN));
+    hist.length = 0;
+    frameCount = 0;
+  }
+  resetState();
+
+  let cFlip = false;
+  // ?stats=1 reads the decoder output back and prints its range, to tell a
+  // broken shader apart from a model whose output saturates to zero.
+  const statsMode = new URLSearchParams(location.search).get('stats') === '1';
+  const statsStaging = statsMode ? device.createBuffer({
+    size: 3 * 64 * 64 * 4,
+    usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+  }) : null;
+  // ?pattern=1 bypasses the decoder and writes a fixed gradient into the frame
+  // buffer. Useful to check the upload/pack/blit path without real weights.
+  const patternMode = new URLSearchParams(location.search).get('pattern') === '1';
+  if (patternMode) {
+    const px = new Float32Array(3 * 64 * 64);
+    for (let y = 0; y < 64; y += 1) {
+      for (let x = 0; x < 64; x += 1) {
+        const i = y * 64 + x;
+        px[i] = x / 63;
+        px[64 * 64 + i] = y / 63;
+        px[2 * 64 * 64 + i] = 0.5;
+      }
+    }
+    device.queue.writeBuffer(model.bufs.d4, 0, px);
+  }
+
+  // -------------------------------------------------------------- dynamics
+
+  async function readLogits(encoder) {
+    device.queue.submit([encoder.finish()]);
+    await model.staging.mapAsync(GPUMapMode.READ);
+    const raw = new Float32Array(model.staging.getMappedRange().slice(0));
+    model.staging.unmap();
+    return raw;
+  }
+
+  async function dynamicsLstm(action) {
+    xState[0] = action[0];
+    xState[1] = action[1];
+    xState[2] = action[2];
+    xState.set(zState, ACTIONS);
+    device.queue.writeBuffer(model.bufs.x, 0, xState);
+
+    const encoder = device.createCommandEncoder();
+    const pass = encoder.beginComputePass();
+    pass.setPipeline(pipelines.matvec);
+    pass.setBindGroup(0, model.ih.bg);
+    pass.dispatchWorkgroups(Math.ceil(model.ih.count / 64));
+    pass.setBindGroup(0, model.hh.bg);
+    pass.dispatchWorkgroups(Math.ceil(model.hh.count / 64));
+    pass.setPipeline(pipelines.lstm);
+    pass.setBindGroup(0, cFlip ? model.lstmBA : model.lstmAB);
+    pass.dispatchWorkgroups(Math.ceil(HIDDEN / 64));
+    pass.setPipeline(pipelines.matvec);
+    pass.setBindGroup(0, model.gmm.bg);
+    pass.dispatchWorkgroups(Math.ceil(model.gmm.count / 64));
+    pass.end();
+    encoder.copyBufferToBuffer(model.bufs.logits, 0, model.staging, 0, model.staging.size);
+    cFlip = !cFlip;
+    return readLogits(encoder);
+  }
+
+  async function dynamicsTransformer(action) {
+    // token is [latent, action] for the transformer, the opposite of the LSTM
+    const token = new Float32Array(35);
+    token.set(zState, 0);
+    token.set(action, LATENT);
+    hist.push(token);
+    if (hist.length > TF.n) hist.shift();
+
+    const n = hist.length;
+    const flat = new Float32Array(TF.n * 35);
+    for (let i = 0; i < n; i += 1) flat.set(hist[i], i * 35);
+    device.queue.writeBuffer(tf.bufs.tok, 0, flat);
+
+    const encoder = device.createCommandEncoder();
+    const pass = encoder.beginComputePass();
+    for (const o of tf.ops.concat(tf.forward)) {
+      o.fill(o.uni, n);
+      pass.setPipeline(o.pipeline);
+      pass.setBindGroup(0, o.bg);
+      pass.dispatchWorkgroups(Math.max(1, Math.ceil(o.count(n) / o.wg)));
+    }
+    pass.end();
+    encoder.copyBufferToBuffer(tf.bufs.out, 0, model.staging, 0, model.staging.size);
+    return readLogits(encoder);
+  }
+
+  async function step() {
+    const action = readAction();
+    const raw = useTransformer
+      ? await dynamicsTransformer(action)
+      : await dynamicsLstm(action);
+
+    const { z, pi, reward, done } = sampleLatent(raw, Number(ui.tau.value), useTransformer);
+    zState.set(z);
+    device.queue.writeBuffer(model.bufs.z, 0, zState);
+
+    // decode z into a frame
+    const enc2 = device.createCommandEncoder();
+    const p2 = enc2.beginComputePass();
+    if (!patternMode) {
+      for (const op of model.decode) {
+        p2.setPipeline(op.kind === 'deconv' ? pipelines.deconv : pipelines.matvec);
+        p2.setBindGroup(0, op.bg);
+        p2.dispatchWorkgroups(Math.ceil(op.count / 64));
+      }
+    }
+    p2.setPipeline(pipelines.pack);
+    p2.setBindGroup(0, model.packBg);
+    p2.dispatchWorkgroups(8, 8);
+    p2.end();
+
+    if (statsMode) {
+      enc2.copyBufferToBuffer(model.bufs.d4, 0, statsStaging, 0, statsStaging.size);
+    }
+
+    const view = context.getCurrentTexture().createView();
+    const rp = enc2.beginRenderPass({
+      colorAttachments: [{ view, loadOp: 'clear', storeOp: 'store', clearValue: { r: 0, g: 0, b: 0, a: 1 } }],
+    });
+    rp.setPipeline(pipelines.blit);
+    rp.setBindGroup(0, model.blitBg);
+    rp.draw(3);
+    rp.end();
+    device.queue.submit([enc2.finish()]);
+
+    if (statsMode && statsStaging) {
+      await statsStaging.mapAsync(GPUMapMode.READ);
+      const px = new Float32Array(statsStaging.getMappedRange().slice(0));
+      statsStaging.unmap();
+      let lo = Infinity;
+      let hi = -Infinity;
+      let sum = 0;
+      for (const v of px) { lo = Math.min(lo, v); hi = Math.max(hi, v); sum += v; }
+      setStatus(`d4 min ${lo.toFixed(3)} max ${hi.toFixed(3)} mean ${(sum / px.length).toFixed(3)}`);
+    }
+
+    frameCount += 1;
+    ui.frames.textContent = String(frameCount);
+    ui.reward.textContent = reward.toFixed(2);
+    ui.done.textContent = done.toFixed(2);
+    drawBars(latentCanvas, zState);
+    drawBars(mixtureCanvas, pi, { unit: true, gap: 6 });
+
+    const now = performance.now();
+    const dt = now - lastTick;
+    lastTick = now;
+    fpsAvg = fpsAvg === 0 ? 1000 / dt : fpsAvg * 0.9 + (1000 / dt) * 0.1;
+    ui.fps.textContent = fpsAvg.toFixed(0);
+  }
+
+  async function loop() {
+    if (!paused) {
+      try {
+        await step();
+      } catch (err) {
+        setStatus(`step failed: ${err.message}`, true);
+        return;
+      }
+    }
+    requestAnimationFrame(loop);
+  }
+
+  window.addEventListener('keydown', (e) => {
+    const k = ACTION_KEYS[e.code];
+    if (k) { keys.add(k); e.preventDefault(); }
+    if (e.code === 'Space') { paused = !paused; e.preventDefault(); }
+    if (e.code === 'KeyR') {
+      seedIndex += 1;
+      resetState();
+    }
+  });
+  window.addEventListener('keyup', (e) => {
+    const k = ACTION_KEYS[e.code];
+    if (k) keys.delete(k);
+  });
+
+  ui.tau.addEventListener('input', () => {
+    ui.tauval.textContent = Number(ui.tau.value).toFixed(2);
+  });
+  ui.tauval.textContent = Number(ui.tau.value).toFixed(2);
+
+  if (tf) {
+    ui.model.value = useTransformer ? 'transformer' : 'lstm';
+    ui.model.addEventListener('change', () => {
+      useTransformer = ui.model.value === 'transformer';
+      resetState();
+    });
+  } else {
+    ui.model.disabled = true;
+  }
+
+  loop();
+}
+
+run().catch((err) => setStatus(String(err && err.message ? err.message : err), true));
