@@ -454,11 +454,45 @@
    ],
    "offset": 4992369,
    "count": 192
+  },
+  {
+   "name": "ctrl.lstm.weight",
+   "shape": [
+    3,
+    288
+   ],
+   "offset": 4992561,
+   "count": 864
+  },
+  {
+   "name": "ctrl.lstm.bias",
+   "shape": [
+    3
+   ],
+   "offset": 4993425,
+   "count": 3
+  },
+  {
+   "name": "ctrl.transformer.weight",
+   "shape": [
+    3,
+    288
+   ],
+   "offset": 4993428,
+   "count": 864
+  },
+  {
+   "name": "ctrl.transformer.bias",
+   "shape": [
+    3
+   ],
+   "offset": 4994292,
+   "count": 3
   }
  ],
  "meta": {
-  "bytes": 19970244,
-  "params": 4992561,
+  "bytes": 19977180,
+  "params": 4994295,
   "latent": 32,
   "hidden": 256,
   "actions": 3,

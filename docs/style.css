@@ -30,7 +30,6 @@ main {
 canvas#screen {
   width: 100%;
   height: auto;
-  aspect-ratio: 1;
   display: block;
   background: #0a0b08;
   border: 1px solid var(--line);
@@ -90,14 +89,6 @@ canvas#screen {
   color: var(--ink);
   min-width: 3.2em;
   text-align: right;
-}
-
-canvas#latent, canvas#mixture {
-  width: 100%;
-  height: auto;
-  display: block;
-  background: #0d0f0b;
-  border: 1px solid var(--line);
 }
 
 dl.meta {

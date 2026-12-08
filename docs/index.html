@@ -1,4 +1,4 @@
-<!DOCTYPE html>
+﻿<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
@@ -9,7 +9,7 @@
 <body>
 <main>
   <section class="stage">
-    <canvas id="screen" width="512" height="512"></canvas>
+    <canvas id="screen" width="512" height="448"></canvas>
     <div id="status" class="status">loading weights…</div>
   </section>
 
@@ -35,11 +35,18 @@
       </select>
     </div>
 
-    <h2>latent z<sub>t</sub> <span class="dim">32</span></h2>
-    <canvas id="latent" width="320" height="90"></canvas>
+    <div class="row">
+      <label for="driver">driver</label>
+      <select id="driver">
+        <option value="manual">keyboard</option>
+        <option value="agent">trained controller</option>
+      </select>
+    </div>
 
-    <h2>mixture weights π <span class="dim">5</span></h2>
-    <canvas id="mixture" width="320" height="80"></canvas>
+    <div class="row">
+      <label for="clip">clip actions</label>
+      <input id="clip" type="checkbox">
+    </div>
 
     <dl class="meta">
       <dt>frame</dt><dd id="frames">0</dd>
@@ -49,15 +56,16 @@
     </dl>
 
     <p class="keys">
-      ↑ accelerate　↓ brake　← → steer　R reset　space pause
+      keyboard driver only: ↑ accelerate　↓ brake　← → steer　R reset　space pause
     </p>
     <p class="note small">
       Weights come from the CarRacing-v0 reproduction in this repository
-      (20-track evaluation: 698.2). The controller is not part of the page —
-      you are the controller, and the world model is doing the driving.
+      (20-track evaluation: 698.2). The trained controller is the same 867
+      parameters that were optimised in the real environment; here it drives
+      inside the model, so it degrades as the dream drifts.
     </p>
   </aside>
 </main>
-<script type="module" src="js/main.js?v=7"></script>
+<script type="module" src="js/main.js?v=14"></script>
 </body>
 </html>

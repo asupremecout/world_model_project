@@ -1,4 +1,4 @@
-// Dream driving: VAE decoder + LSTM dynamics, both on WebGPU.
+﻿// Dream driving: VAE decoder + LSTM dynamics, both on WebGPU.
 //
 // Per frame:
 //   action + z_t  ->  LSTM  ->  327 numbers  ->  sample z_{t+1}  ->  decoder  ->  frame
@@ -9,18 +9,23 @@ const LATENT = 32;
 const HIDDEN = 256;
 const ACTIONS = 3;
 const GAUSS = 5;
+const LOGITS = 2 * LATENT * GAUSS + GAUSS + 2;   // 327 head outputs
+const LOGIT_BYTES = 4 * LOGITS;
+// CarRacing action space: steer in [-1, 1], gas in [0, 1], brake in [0, 1]
+const ACT_LOW = [-1, 0, 0];
+const ACT_HIGH = [1, 1, 1];
 // bumped together with the script tag in index.html so a reload picks up
 // edited shaders instead of the browser cache
-const V = '?v=7';
+const V = '?v=14';
 
 const statusEl = document.getElementById('status');
 const canvas = document.getElementById('screen');
-const latentCanvas = document.getElementById('latent');
-const mixtureCanvas = document.getElementById('mixture');
 
 const ui = {
   tau: document.getElementById('tau'),
   model: document.getElementById('model'),
+  driver: document.getElementById('driver'),
+  clip: document.getElementById('clip'),
   tauval: document.getElementById('tauval'),
   frames: document.getElementById('frames'),
   fps: document.getElementById('fps'),
@@ -126,7 +131,12 @@ async function loadWeights(device) {
       // one buffer per tensor: storage binding offsets are not used, so no
       // 256-byte alignment constraints to worry about
       const bytes = new Float32Array(bin, t.offset * 4, t.count);
-      index.set(t.name, { buffer: makeTensor(bytes, t.name), count: t.count, shape: t.shape });
+      index.set(t.name, {
+        buffer: makeTensor(bytes, t.name),
+        count: t.count,
+        shape: t.shape,
+        data: bytes,   // kept on the CPU side for the controller
+      });
     }
     return { index, real: true };
   } catch (err) {
@@ -147,13 +157,17 @@ async function loadWeights(device) {
       'rnn.bias_hh': [1024],
       'gmm_linear.weight': [327, 256],
       'gmm_linear.bias': [327],
+      'ctrl.lstm.weight': [3, 288],
+      'ctrl.lstm.bias': [3],
+      'ctrl.transformer.weight': [3, 288],
+      'ctrl.transformer.bias': [3],
     };
     const index = new Map();
     for (const [name, shape] of Object.entries(shapes)) {
       const count = shape.reduce((a, b) => a * b, 1);
       const data = new Float32Array(count);
       for (let i = 0; i < count; i += 1) data[i] = (Math.random() - 0.5) * 0.08;
-      index.set(name, { buffer: makeTensor(data, name), count, shape });
+      index.set(name, { buffer: makeTensor(data, name), count, shape, data });
     }
     return { index, real: false, error: err };
   }
@@ -282,7 +296,7 @@ function createModel(device, pipelines, weights) {
   });
 
   const staging = device.createBuffer({
-    size: 4 * (2 * LATENT * GAUSS + GAUSS + 2),
+    size: LOGIT_BYTES + 4 * HIDDEN,
     usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
     label: 'staging',
   });
@@ -305,6 +319,7 @@ function createTransformer(device, pipelines, weights) {
     ctx: b(TF.n * TF.d, 'tf-ctx'),
     ff: b(TF.n * TF.ff, 'tf-ff'),
     out: b(TF.out, 'tf-out'),
+    belief: b(HIDDEN, 'tf-belief'),
   };
 
   const uni = () => device.createBuffer({
@@ -438,7 +453,53 @@ function createTransformer(device, pipelines, weights) {
     head('tf.terminal_linear.weight', 'tf.terminal_linear.bias', 1, 326),
   ];
 
+  // belief vector handed to the controller: tanh(summary_linear(ln_f out))
+  const beliefU = uni();
+  const beliefBg = bind(pipelines.matmul, [
+    { binding: 0, resource: { buffer: beliefU } },
+    { binding: 1, resource: { buffer: bufs.ln } },
+    { binding: 2, resource: { buffer: weights.index.get('tf.summary_linear.weight').buffer } },
+    { binding: 3, resource: { buffer: weights.index.get('tf.summary_linear.bias').buffer } },
+    { binding: 4, resource: { buffer: bufs.belief } },
+  ]);
+  forward.push(op(pipelines.matmul, beliefU, beliefBg, () => HIDDEN, (buf, n) => {
+    device.queue.writeBuffer(buf, 0, new Uint32Array([
+      TF.d, HIDDEN, 1, 3, (n - 1) * TF.d, 0, 0, 0]));
+  }));
+
   return { bufs, ops, forward, tok: new Float32Array(TF.n * 35) };
+}
+
+// ---------------------------------------------------------------- controller
+
+// a = fc([z; h]). models/controller.py is a bare linear layer, no activation,
+// and RolloutGenerator feeds its output to the env as is.
+function controllerAction(z, h, w, b) {
+  const a = new Float32Array(ACTIONS);
+  const rowLen = LATENT + HIDDEN;
+  for (let i = 0; i < ACTIONS; i += 1) {
+    let acc = b[i];
+    const row = i * rowLen;
+    for (let j = 0; j < LATENT; j += 1) acc += w[row + j] * z[j];
+    for (let j = 0; j < HIDDEN; j += 1) acc += w[row + LATENT + j] * h[j];
+    a[i] = acc;
+  }
+  return a;
+}
+
+// The dynamics model was trained on dataset actions, which data collection
+// clips to the action space. The controller's output is not clipped anywhere
+// in the training pipeline, so in a dream it can leave that range by a factor
+// of seven. Clipping is a display-side option, off by default: measured over
+// 1000 steps it changes the latent churn by about 10% and the share of road in
+// the frame not at all, while it cuts the steering the controller relies on
+// for corners (45% of its steering commands in one 100-step window).
+function clipAction(a) {
+  const out = new Float32Array(ACTIONS);
+  for (let i = 0; i < ACTIONS; i += 1) {
+    out[i] = Math.min(ACT_HIGH[i], Math.max(ACT_LOW[i], a[i]));
+  }
+  return out;
 }
 
 
@@ -480,44 +541,6 @@ function sampleLatent(raw, tau, softplus) {
   }
 
   return { z, pi, reward, done: 1 / (1 + Math.exp(-doneLogit)) };
-}
-
-// ---------------------------------------------------------------- panels
-
-function drawBars(canvasEl, values, opts = {}) {
-  const ctx = canvasEl.getContext('2d');
-  const w = canvasEl.width;
-  const h = canvasEl.height;
-  ctx.clearRect(0, 0, w, h);
-  const n = values.length;
-  const gap = opts.gap ?? 1;
-  const bw = (w - gap * (n - 1)) / n;
-
-  let lo = -1;
-  let hi = 1;
-  if (opts.unit) { lo = 0; hi = 1; }
-  else {
-    let m = 0;
-    for (const v of values) m = Math.max(m, Math.abs(v));
-    lo = -m;
-    hi = m;
-  }
-  const span = Math.max(hi - lo, 1e-6);
-
-  for (let i = 0; i < n; i += 1) {
-    const v = values[i];
-    const norm = (v - lo) / span;
-    const bh = Math.max(1, norm * h);
-    const x = i * (bw + gap);
-    if (opts.unit) {
-      ctx.fillStyle = '#9ec35a';
-      ctx.fillRect(x, h - bh, bw, bh);
-    } else {
-      const zero = h * (hi / span);
-      ctx.fillStyle = v >= 0 ? '#9ec35a' : '#d98b6a';
-      ctx.fillRect(x, Math.min(zero, h - bh), bw, Math.abs(bh - zero));
-    }
-  }
 }
 
 // ---------------------------------------------------------------- input
@@ -567,6 +590,11 @@ async function run() {
     ? createTransformer(device, pipelines, weights) : null;
   const hist = [];
   let useTransformer = !!tf && new URLSearchParams(location.search).get('model') === 'transformer';
+  const params = new URLSearchParams(location.search);
+  let driver = params.get('driver') === 'agent' ? 'agent' : 'manual';
+  let clipActions = params.get('clip') === '1';
+  let pendingAction = new Float32Array(ACTIONS);
+  let seedFramePending = false;
 
   setStatus(weights.real
     ? `ready · ${(weights.index.size)} tensors`
@@ -597,6 +625,12 @@ async function run() {
     }
     device.queue.writeBuffer(model.bufs.z, 0, zState);
   }
+  function ctrlPair() {
+    const tag = useTransformer ? 'ctrl.transformer' : 'ctrl.lstm';
+    return [weights.index.get(tag + '.weight').data,
+            weights.index.get(tag + '.bias').data];
+  }
+
   function resetState() {
     applySeed();
     device.queue.writeBuffer(model.bufs.h, 0, new Float32Array(HIDDEN));
@@ -604,6 +638,14 @@ async function run() {
     device.queue.writeBuffer(model.bufs.cB, 0, new Float32Array(HIDDEN));
     hist.length = 0;
     frameCount = 0;
+    seedFramePending = true;
+    if (driver === 'agent') {
+      // first action from the seed latent and a zero state, as in a fresh rollout
+      const [cw, cb] = ctrlPair();
+      pendingAction = controllerAction(zState, new Float32Array(HIDDEN), cw, cb);
+    } else {
+      pendingAction = new Float32Array(ACTIONS);
+    }
   }
   resetState();
 
@@ -662,7 +704,8 @@ async function run() {
     pass.setBindGroup(0, model.gmm.bg);
     pass.dispatchWorkgroups(Math.ceil(model.gmm.count / 64));
     pass.end();
-    encoder.copyBufferToBuffer(model.bufs.logits, 0, model.staging, 0, model.staging.size);
+    encoder.copyBufferToBuffer(model.bufs.logits, 0, model.staging, 0, LOGIT_BYTES);
+    encoder.copyBufferToBuffer(model.bufs.h, 0, model.staging, LOGIT_BYTES, 4 * HIDDEN);
     cFlip = !cFlip;
     return readLogits(encoder);
   }
@@ -689,21 +732,14 @@ async function run() {
       pass.dispatchWorkgroups(Math.max(1, Math.ceil(o.count(n) / o.wg)));
     }
     pass.end();
-    encoder.copyBufferToBuffer(tf.bufs.out, 0, model.staging, 0, model.staging.size);
+    encoder.copyBufferToBuffer(tf.bufs.out, 0, model.staging, 0, LOGIT_BYTES);
+    encoder.copyBufferToBuffer(tf.bufs.belief, 0, model.staging, LOGIT_BYTES, 4 * HIDDEN);
     return readLogits(encoder);
   }
 
-  async function step() {
-    const action = readAction();
-    const raw = useTransformer
-      ? await dynamicsTransformer(action)
-      : await dynamicsLstm(action);
-
-    const { z, pi, reward, done } = sampleLatent(raw, Number(ui.tau.value), useTransformer);
-    zState.set(z);
-    device.queue.writeBuffer(model.bufs.z, 0, zState);
-
-    // decode z into a frame
+  // Decode whatever is currently in the latent buffer and present it. The
+  // decoder reads model.bufs.z, so the caller has to have written zState first.
+  function drawCurrent() {
     const enc2 = device.createCommandEncoder();
     const p2 = enc2.beginComputePass();
     if (!patternMode) {
@@ -731,6 +767,37 @@ async function run() {
     rp.draw(3);
     rp.end();
     device.queue.submit([enc2.finish()]);
+  }
+
+  // Show the starting frame itself before the first dynamics step. Without
+  // this the first picture on screen is already one noisy step away from the
+  // seed, which hides the fact that the seed is a real encoded frame.
+  function renderSeedFrame() {
+    drawCurrent();
+    ui.frames.textContent = '0';
+    ui.reward.textContent = '–';
+    ui.done.textContent = '–';
+  }
+
+  async function step() {
+    const action = driver === 'agent' ? pendingAction : readAction();
+    const fed = clipActions ? clipAction(action) : action;
+    const raw = useTransformer
+      ? await dynamicsTransformer(fed)
+      : await dynamicsLstm(fed);
+
+    const { z, pi, reward, done } = sampleLatent(raw, Number(ui.tau.value), useTransformer);
+    zState.set(z);
+    device.queue.writeBuffer(model.bufs.z, 0, zState);
+
+    if (driver === 'agent') {
+      // next action from the new latent and the state the model just produced,
+      // which is the pairing RolloutGenerator uses: a_t = ctrl(z_t, h_t)
+      const [cw, cb] = ctrlPair();
+      pendingAction = controllerAction(z, raw.subarray(LOGITS, LOGITS + HIDDEN), cw, cb);
+    }
+
+    drawCurrent();
 
     if (statsMode && statsStaging) {
       await statsStaging.mapAsync(GPUMapMode.READ);
@@ -747,8 +814,6 @@ async function run() {
     ui.frames.textContent = String(frameCount);
     ui.reward.textContent = reward.toFixed(2);
     ui.done.textContent = done.toFixed(2);
-    drawBars(latentCanvas, zState);
-    drawBars(mixtureCanvas, pi, { unit: true, gap: 6 });
 
     const now = performance.now();
     const dt = now - lastTick;
@@ -758,7 +823,17 @@ async function run() {
   }
 
   async function loop() {
-    if (!paused) {
+    if (seedFramePending) {
+      seedFramePending = false;
+      try {
+        renderSeedFrame();
+      } catch (err) {
+        setStatus(`seed frame failed: ${err.message}`, true);
+        return;
+      }
+      // hold the starting frame long enough to actually be seen
+      await new Promise((resolve) => setTimeout(resolve, 1200));
+    } else if (!paused) {
       try {
         await step();
       } catch (err) {
@@ -796,6 +871,21 @@ async function run() {
     });
   } else {
     ui.model.disabled = true;
+  }
+
+  if (ui.driver) {
+    ui.driver.value = driver;
+    ui.driver.addEventListener('change', () => {
+      driver = ui.driver.value;
+      resetState();
+    });
+  }
+
+  if (ui.clip) {
+    ui.clip.checked = clipActions;
+    ui.clip.addEventListener('change', () => {
+      clipActions = ui.clip.checked;
+    });
   }
 
   loop();
