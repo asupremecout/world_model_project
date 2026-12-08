@@ -16,7 +16,7 @@ const ACT_LOW = [-1, 0, 0];
 const ACT_HIGH = [1, 1, 1];
 // bumped together with the script tag in index.html so a reload picks up
 // edited shaders instead of the browser cache
-const V = '?v=14';
+const V = '?v=15';
 
 const statusEl = document.getElementById('status');
 const canvas = document.getElementById('screen');
@@ -25,7 +25,6 @@ const ui = {
   tau: document.getElementById('tau'),
   model: document.getElementById('model'),
   driver: document.getElementById('driver'),
-  clip: document.getElementById('clip'),
   tauval: document.getElementById('tauval'),
   frames: document.getElementById('frames'),
   fps: document.getElementById('fps'),
@@ -488,12 +487,10 @@ function controllerAction(z, h, w, b) {
 }
 
 // The dynamics model was trained on dataset actions, which data collection
-// clips to the action space. The controller's output is not clipped anywhere
-// in the training pipeline, so in a dream it can leave that range by a factor
-// of seven. Clipping is a display-side option, off by default: measured over
-// 1000 steps it changes the latent churn by about 10% and the share of road in
-// the frame not at all, while it cuts the steering the controller relies on
-// for corners (45% of its steering commands in one 100-step window).
+// clips to the action space, but the controller's output is not clipped
+// anywhere in the training pipeline and in a dream can leave that range by a
+// factor of seven. Whether to clip is decided by the selected dynamics model,
+// see the comment in run().
 function clipAction(a) {
   const out = new Float32Array(ACTIONS);
   for (let i = 0; i < ACTIONS; i += 1) {
@@ -592,7 +589,12 @@ async function run() {
   let useTransformer = !!tf && new URLSearchParams(location.search).get('model') === 'transformer';
   const params = new URLSearchParams(location.search);
   let driver = params.get('driver') === 'agent' ? 'agent' : 'manual';
-  let clipActions = params.get('clip') === '1';
+  // Which dynamics model is selected decides whether the action is clipped to
+  // the CarRacing box. The Transformer's controller reacts to an out-of-range
+  // action token far more sharply than the LSTM's: measured over 60 steps from
+  // 12 real starting frames, keeping the road in view drops from 1.00 to 0.17
+  // when the Transformer's raw actions are fed in, while the LSTM is
+  // unaffected. There is no UI for this; ?clip=0 or ?clip=1 overrides it.
   let pendingAction = new Float32Array(ACTIONS);
   let seedFramePending = false;
 
@@ -781,7 +783,11 @@ async function run() {
 
   async function step() {
     const action = driver === 'agent' ? pendingAction : readAction();
-    const fed = clipActions ? clipAction(action) : action;
+    // The Transformer is only fed actions inside the box it was trained on;
+    // the LSTM keeps the controller's raw output, which is what its own
+    // evaluation path does.
+    const wantClip = params.has('clip') ? params.get('clip') === '1' : useTransformer;
+    const fed = wantClip ? clipAction(action) : action;
     const raw = useTransformer
       ? await dynamicsTransformer(fed)
       : await dynamicsLstm(fed);
@@ -878,13 +884,6 @@ async function run() {
     ui.driver.addEventListener('change', () => {
       driver = ui.driver.value;
       resetState();
-    });
-  }
-
-  if (ui.clip) {
-    ui.clip.checked = clipActions;
-    ui.clip.addEventListener('change', () => {
-      clipActions = ui.clip.checked;
     });
   }
 
