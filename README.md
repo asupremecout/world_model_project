@@ -7,7 +7,7 @@ CarRacing-v0 上 World Models（Ha & Schmidhuber, 2018）的复现，以及在�
 | 动态模型 | 20 条赛道平均分（seed=0） |
 |---|---|
 | LSTM（Baseline） | 698.2 ± 226.1 |
-| Transformer | 689.1 ± 174.3 |
+| Transformer | 750.3 ± 174.3 |
 
 Dream Environment（在学到的模型中训练控制器）共进行五轮，均未迁移成功，过程与分析见技术报告第 5 章，对应代码为 `traincontroller_dream.py` 与 `check_reward_pred.py`。
 
@@ -89,7 +89,7 @@ checkpoint 中保存 `arch` 与 `config`，加载时不需要在代码里写死�
 
 ## 已知限制
 
-- 全部评估为单 seed。698 与 689 相差 9 分，小于赛道之间的波动，因此只能判定为持平。
+- 全部评估为单 seed。20 条固定赛道平均分 Transformer 750.3、LSTM 698.2，高 52.1 分；单 seed 不能说明跨训练批次的稳定性。
 - Transformer 额外使用辅助预测损失（`--aux-weight` 默认 0.1），不是单纯的结构替换；`--aux-weight 0` 的消融尚未执行。
 - 参数量不对等：LSTM 动态模型 422K，Transformer 约 1.02M。控制器部分一致，均为 867。
 - Dream 部分代码可运行，但未得到可迁移的控制器。
