@@ -1,6 +1,8 @@
 # World Models 复现与 Transformer 动态模型替换
 
-CarRacing-v0 上 World Models（Ha & Schmidhuber, 2018）的复现，以及在同一套系统中将 LSTM 动态模型替换为 Transformer 的对照实验。技术报告与调研报告另行提交，本仓库只包含代码。
+在线演示：https://asupremecout.github.io/world_model_project/ （在浏览器里用训练好的模型逐帧生成驾驶画面，不需要安装）
+
+CarRacing-v0 上 World Models（Ha & Schmidhuber, 2018）的复现，以及在同一套系统中将 LSTM 动态模型替换为 Transformer 的对照实验。技术报告与调研报告另行提交，本仓库包含代码与演示页。
 
 ## 结果
 
