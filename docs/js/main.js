@@ -1,4 +1,4 @@
-﻿// Dream driving: VAE decoder + LSTM dynamics, both on WebGPU.
+// Dream driving: VAE decoder + LSTM dynamics, both on WebGPU.
 //
 // Per frame:
 //   action + z_t  ->  LSTM  ->  327 numbers  ->  sample z_{t+1}  ->  decoder  ->  frame
@@ -20,6 +20,11 @@ const V = '?v=15';
 
 const statusEl = document.getElementById('status');
 const canvas = document.getElementById('screen');
+const startBtn = document.getElementById('start');
+const nextBtn = document.getElementById('next');
+const barHint = document.getElementById('barHint');
+const modelNote = document.getElementById('modelNote');
+const footNote = document.getElementById('footNote');
 
 const ui = {
   tau: document.getElementById('tau'),
@@ -33,7 +38,8 @@ const ui = {
 };
 
 const keys = new Set();
-let paused = false;
+let paused = true;
+let started = false;
 let frameCount = 0;
 let lastTick = performance.now();
 let fpsAvg = 0;
@@ -45,6 +51,16 @@ function setStatus(text, isError = false) {
   statusEl.textContent = text;
   statusEl.classList.toggle('error', isError);
 }
+
+const MODEL_NOTES = {
+  lstm: 'LSTM + MDN：2018 年论文原版，用 LSTM 预测下一帧隐变量。',
+  transformer: 'Transformer：把 LSTM 换成因果自注意力，预测同一件事。',
+};
+
+const FOOT_NOTES = {
+  lstm: '权重来自本仓库的 CarRacing-v0 复现。698.2 分是训练好的控制器在真实环境里跑 20 个赛道得到的平均分（闭环评估）；这个页面不接入真实环境，画面是模型从一张真实截图开始逐帧生成的（开环），所以页面上没有得分。',
+  transformer: '权重来自本仓库的 CarRacing-v0 复现。689.1 分是训练好的控制器在真实环境里跑 20 个赛道得到的平均分（闭环评估）；这个页面不接入真实环境，画面是模型从一张真实截图开始逐帧生成的（开环），所以页面上没有得分。',
+};
 
 // ---------------------------------------------------------------- shaders
 
@@ -561,34 +577,39 @@ function readAction() {
 // ---------------------------------------------------------------- main
 
 async function run() {
-  setStatus('starting WebGPU…');
+  setStatus('正在启动 WebGPU…');
   if (!navigator.gpu) {
-    setStatus('WebGPU not available in this browser', true);
+    setStatus('此浏览器不支持 WebGPU，请改用新版 Chrome 或 Edge（113 及以上）。', true);
     return;
   }
   const adapter = await navigator.gpu.requestAdapter();
   if (!adapter) {
-    setStatus('no GPU adapter', true);
+    setStatus('找不到可用的 GPU。', true);
     return;
   }
   const device = await adapter.requestDevice();
-  device.lost.then((info) => setStatus(`device lost: ${info.message}`, true));
+  device.lost.then((info) => setStatus(`GPU 设备丢失：${info.message}`, true));
   device.addEventListener('uncapturederror', (e) => {
     console.error(e.error);
-    setStatus(`gpu error: ${e.error.message}`, true);
+    setStatus(`GPU 错误：${e.error.message}`, true);
   });
 
-  setStatus('compiling shaders…');
+  setStatus('正在编译着色器…');
   const pipelines = await buildPipelines(device);
-  setStatus('loading weights…');
+  setStatus('正在下载模型权重（约 20 MB）…');
   const weights = await loadWeights(device);
+  if (!weights.real) {
+    const reason = weights.error && weights.error.message ? weights.error.message : '未知错误';
+    setStatus(`权重下载失败：${reason}。检查网络后刷新页面。`, true);
+    return;
+  }
   const model = createModel(device, pipelines, weights);
   const tf = weights.index.has('tf.pos_embed')
     ? createTransformer(device, pipelines, weights) : null;
   const hist = [];
   let useTransformer = !!tf && new URLSearchParams(location.search).get('model') === 'transformer';
   const params = new URLSearchParams(location.search);
-  let driver = params.get('driver') === 'agent' ? 'agent' : 'manual';
+  let driver = params.get('driver') === 'manual' ? 'manual' : 'agent';
   // Which dynamics model is selected decides whether the action is clipped to
   // the CarRacing box. The Transformer's controller reacts to an out-of-range
   // action token far more sharply than the LSTM's: measured over 60 steps from
@@ -598,9 +619,7 @@ async function run() {
   let pendingAction = new Float32Array(ACTIONS);
   let seedFramePending = false;
 
-  setStatus(weights.real
-    ? `ready · ${(weights.index.size)} tensors`
-    : 'no exported weights yet — running with random numbers', !weights.real);
+  setStatus('正在准备起始画面…');
 
   const context = canvas.getContext('webgpu');
   const format = navigator.gpu.getPreferredCanvasFormat();
@@ -641,6 +660,7 @@ async function run() {
     hist.length = 0;
     frameCount = 0;
     seedFramePending = true;
+    if (nextBtn) nextBtn.disabled = true;
     if (driver === 'agent') {
       // first action from the seed latent and a zero state, as in a fresh rollout
       const [cw, cb] = ctrlPair();
@@ -650,6 +670,9 @@ async function run() {
     }
   }
   resetState();
+  startBtn.disabled = false;
+  startBtn.textContent = '开始';
+  setStatus('已就绪 · 点「开始」');
 
   let cFlip = false;
   // ?stats=1 reads the decoder output back and prints its range, to tell a
@@ -779,6 +802,7 @@ async function run() {
     ui.frames.textContent = '0';
     ui.reward.textContent = '–';
     ui.done.textContent = '–';
+    if (nextBtn) nextBtn.disabled = false;
   }
 
   async function step() {
@@ -821,40 +845,98 @@ async function run() {
     ui.reward.textContent = reward.toFixed(2);
     ui.done.textContent = done.toFixed(2);
 
-    const now = performance.now();
-    const dt = now - lastTick;
-    lastTick = now;
-    fpsAvg = fpsAvg === 0 ? 1000 / dt : fpsAvg * 0.9 + (1000 / dt) * 0.1;
-    ui.fps.textContent = fpsAvg.toFixed(0);
+    // Only measure while the loop is driving itself: a manual step after a
+    // pause would otherwise count the time spent paused as a frame interval.
+    if (!paused) {
+      const now = performance.now();
+      const dt = now - lastTick;
+      lastTick = now;
+      fpsAvg = fpsAvg === 0 ? 1000 / dt : fpsAvg * 0.9 + (1000 / dt) * 0.1;
+      ui.fps.textContent = fpsAvg.toFixed(0);
+    }
+  }
+
+  function togglePause() {
+    if (paused) {
+      paused = false;
+      started = true;
+      if (barHint) barHint.hidden = true;
+      startBtn.textContent = '暂停';
+      lastTick = performance.now();
+      setStatus('生成中…');
+    } else {
+      paused = true;
+      startBtn.textContent = '继续';
+      setStatus('已暂停');
+    }
+  }
+
+  let busy = false;
+  let failed = false;
+
+  async function doStep() {
+    if (busy || failed) return;
+    busy = true;
+    try {
+      await step();
+    } catch (err) {
+      failed = true;
+      setStatus(`生成失败：${err.message}`, true);
+    } finally {
+      busy = false;
+    }
   }
 
   async function loop() {
+    if (failed) return;
     if (seedFramePending) {
       seedFramePending = false;
       try {
         renderSeedFrame();
       } catch (err) {
-        setStatus(`seed frame failed: ${err.message}`, true);
+        failed = true;
+        setStatus(`起始画面生成失败：${err.message}`, true);
         return;
       }
+      setStatus('起始画面：真实截图经 VAE 编码');
       // hold the starting frame long enough to actually be seen
       await new Promise((resolve) => setTimeout(resolve, 1200));
-    } else if (!paused) {
-      try {
-        await step();
-      } catch (err) {
-        setStatus(`step failed: ${err.message}`, true);
-        return;
-      }
+      if (paused) setStatus(started ? '已暂停' : '已就绪 · 点「开始」');
+      else setStatus('生成中…');
+    } else if (!paused && !busy) {
+      await doStep();
+      if (failed) return;
     }
     requestAnimationFrame(loop);
   }
 
+  startBtn.addEventListener('click', togglePause);
+
+  if (nextBtn) {
+    nextBtn.addEventListener('click', async () => {
+      if (!paused) {
+        paused = true;
+        startBtn.textContent = '继续';
+      }
+      while (busy) await new Promise((resolve) => setTimeout(resolve, 16));
+      await doStep();
+      if (!failed && !seedFramePending) {
+        setStatus(started ? `已暂停 · 第 ${frameCount} 帧` : `第 ${frameCount} 帧 · 点「开始」播放`);
+      }
+    });
+  }
+
   window.addEventListener('keydown', (e) => {
+    const tag = e.target && e.target.tagName;
+    const inField = tag === 'SELECT' || tag === 'INPUT' || tag === 'TEXTAREA';
     const k = ACTION_KEYS[e.code];
-    if (k) { keys.add(k); e.preventDefault(); }
-    if (e.code === 'Space') { paused = !paused; e.preventDefault(); }
-    if (e.code === 'KeyR') {
+    if (k && !inField) { keys.add(k); e.preventDefault(); }
+    if (e.code === 'Space') {
+      if (tag === 'BUTTON') return;   // let the button handle its own click
+      togglePause();
+      e.preventDefault();
+    }
+    if (e.code === 'KeyR' && !inField) {
       seedIndex += 1;
       resetState();
     }
@@ -869,10 +951,18 @@ async function run() {
   });
   ui.tauval.textContent = Number(ui.tau.value).toFixed(2);
 
+  function updateModelNote() {
+    const key = useTransformer ? 'transformer' : 'lstm';
+    if (modelNote) modelNote.textContent = MODEL_NOTES[key];
+    if (footNote) footNote.textContent = FOOT_NOTES[key];
+  }
+  updateModelNote();
+
   if (tf) {
     ui.model.value = useTransformer ? 'transformer' : 'lstm';
     ui.model.addEventListener('change', () => {
       useTransformer = ui.model.value === 'transformer';
+      updateModelNote();
       resetState();
     });
   } else {
